@@ -81,6 +81,14 @@ jobs:
           const TARGET_REF = 'ovzylwfspyvdxj';
           const ALLOWED_SSL = new Set(['require', 'verify-ca', 'verify-full']);
 
+          function safeDecode(value) {
+            try {
+              return decodeURIComponent(value || '');
+            } catch {
+              return value || '';
+            }
+          }
+
           function validateDbUrl(name, raw, expectPort) {
             if (!raw || !raw.trim()) {
               throw new Error(`Missing required secret: ${name}`);
@@ -94,18 +102,63 @@ jobs:
             if (parsed.protocol !== 'postgresql:' && parsed.protocol !== 'postgres:') {
               throw new Error(`${name} must use postgresql:// or postgres://`);
             }
+
             const host = parsed.hostname.toLowerCase();
             const port = parsed.port || '5432';
+            const dbName = parsed.pathname || '/';
             const sslmode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
-            const pgbouncer = parsed.searchParams.get('pgbouncer');
-            const tenantMatch = parsed.username.includes('.') && parsed.username.split('.')[1] === TARGET_REF;
-            const directHostMatch = host === `db.${TARGET_REF}.supabase.co`;
+            const sslFlag = (parsed.searchParams.get('ssl') || '').toLowerCase();
+            const hasSsl = ALLOWED_SSL.has(sslmode) || sslFlag === 'true';
+            const pgbouncer = (parsed.searchParams.get('pgbouncer') || '').toLowerCase();
 
-            if (!tenantMatch && !directHostMatch) {
-              throw new Error(`${name} does not match expected Supabase project ${TARGET_REF}`);
+            const decodedUser = safeDecode(parsed.username).trim();
+            const normalizedUser = decodedUser.toLowerCase();
+            const userParts = normalizedUser.split('.').filter(Boolean);
+            const hasDotRef = normalizedUser.includes('.') && userParts.length >= 2;
+            const usernameMatchesRef = hasDotRef && userParts[userParts.length - 1] === TARGET_REF;
+            const usernameContainsRef = normalizedUser.includes(TARGET_REF);
+
+            const isPoolerHost = /^[a-z0-9-]+\.pooler\.supabase\.com$/.test(host);
+            const isDirectHost = host === `db.${TARGET_REF}.supabase.co`;
+
+            const maskedUsername = !decodedUser
+              ? '[EMPTY]'
+              : hasDotRef
+                ? `${userParts.slice(0, -1).join('.')}.${usernameMatchesRef ? TARGET_REF : '[OTHER_REF]'}`
+                : decodedUser;
+
+            console.log(`${name} metadata:`, JSON.stringify({
+              hostname: host,
+              port,
+              parsedUsername: maskedUsername,
+              databaseName: dbName,
+              queryParamKeys: Array.from(parsed.searchParams.keys()),
+              usernameContainsExpectedRef: usernameContainsRef,
+              exactTenantMatch: usernameMatchesRef,
+              directHostMatch: isDirectHost,
+              poolerHostMatch: isPoolerHost,
+              pgbouncer: pgbouncer || null,
+              sslmode: sslmode || null,
+            }));
+
+            if (expectPort === '6543') {
+              if (!isPoolerHost || !usernameMatchesRef) {
+                throw new Error(
+                  `${name} does not match expected Supabase Transaction Pooler for project ${TARGET_REF}`,
+                );
+              }
+            } else {
+              const validPooler = isPoolerHost && usernameMatchesRef;
+              const validDirect = isDirectHost && (!hasDotRef || usernameMatchesRef);
+              if (!validPooler && !validDirect) {
+                throw new Error(
+                  `${name} does not match expected Supabase Session Pooler or direct host for project ${TARGET_REF}`,
+                );
+              }
             }
-            if (!ALLOWED_SSL.has(sslmode)) {
-              throw new Error(`${name} must enforce sslmode=require (or verify-ca/verify-full)`);
+
+            if (!hasSsl) {
+              throw new Error(`${name} must enforce SSL (sslmode=require|verify-ca|verify-full or ssl=true)`);
             }
             if (port !== expectPort) {
               throw new Error(`${name} must use port ${expectPort} (got ${port})`);
@@ -116,7 +169,8 @@ jobs:
             if (expectPort === '5432' && pgbouncer === 'true') {
               throw new Error(`${name} (:5432) must not set pgbouncer=true`);
             }
-            console.log(`${name} validated: project=${TARGET_REF} port=${port} sslmode=${sslmode}`);
+
+            console.log(`${name} validated: project=${TARGET_REF} port=${port}`);
           }
 
           validateDbUrl('DATABASE_URL', process.env.DATABASE_URL, '6543');
