@@ -1,0 +1,348 @@
+name: Production Database Initialization
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'Select the single database initialization operation to run'
+        type: choice
+        required: true
+        default: preflight
+        options:
+          - preflight
+          - migrate
+          - bootstrap
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-db-init
+  cancel-in-progress: false
+
+jobs:
+  database-init:
+    name: Production DB (${{ inputs.operation }})
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.20.2'
+          cache: 'npm'
+
+      - name: Verify schema, migrations, and bootstrap files exist
+        env:
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          test -f prisma/schema.prisma
+          test -f prisma/migrations/migration_lock.toml
+          test -d prisma/migrations/20261102000100_init
+          test -d prisma/migrations/20261114083020_add_news_comments
+          test -d prisma/migrations/20261210000100_enable_rls_isolation
+          test -d prisma/migrations/20261211000100_add_contact_inquiries
+          if [ "$OPERATION" = "bootstrap" ]; then
+            test -f prisma/bootstrap-production-accounts.ts
+            test -f prisma/tsconfig.json
+          fi
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Verify pinned Prisma CLI & Client (5.22.0) and generate client
+        run: |
+          node << 'EOF'
+          const cliPkg = require('./node_modules/prisma/package.json');
+          const clientPkg = require('./node_modules/@prisma/client/package.json');
+          if (cliPkg.version !== '5.22.0' || clientPkg.version !== '5.22.0') {
+            throw new Error(`Expected Prisma 5.22.0; got CLI=${cliPkg.version}, Client=${clientPkg.version}`);
+          }
+          console.log('Verified Prisma CLI & Client pinned at', cliPkg.version);
+          EOF
+          ./node_modules/.bin/prisma generate --schema=prisma/schema.prisma
+
+      - name: Validate required secrets and target Supabase project (ovzylwfspyvdxj)
+        env:
+          OPERATION: ${{ inputs.operation }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          CITIZEN_PASSWORD: ${{ secrets.CITIZEN_PASSWORD }}
+        run: |
+          node << 'EOF'
+          const TARGET_REF = 'ovzylwfspyvdxj';
+          const ALLOWED_SSL = new Set(['require', 'verify-ca', 'verify-full']);
+
+          function validateDbUrl(name, raw, expectPort) {
+            if (!raw || !raw.trim()) {
+              throw new Error(`Missing required secret: ${name}`);
+            }
+            let parsed;
+            try {
+              parsed = new URL(raw.trim());
+            } catch {
+              throw new Error(`Invalid PostgreSQL URL syntax in ${name}`);
+            }
+            if (parsed.protocol !== 'postgresql:' && parsed.protocol !== 'postgres:') {
+              throw new Error(`${name} must use postgresql:// or postgres://`);
+            }
+            const host = parsed.hostname.toLowerCase();
+            const port = parsed.port || '5432';
+            const sslmode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+            const pgbouncer = parsed.searchParams.get('pgbouncer');
+            const tenantMatch = parsed.username.includes('.') && parsed.username.split('.')[1] === TARGET_REF;
+            const directHostMatch = host === `db.${TARGET_REF}.supabase.co`;
+
+            if (!tenantMatch && !directHostMatch) {
+              throw new Error(`${name} does not match expected Supabase project ${TARGET_REF}`);
+            }
+            if (!ALLOWED_SSL.has(sslmode)) {
+              throw new Error(`${name} must enforce sslmode=require (or verify-ca/verify-full)`);
+            }
+            if (port !== expectPort) {
+              throw new Error(`${name} must use port ${expectPort} (got ${port})`);
+            }
+            if (expectPort === '6543' && pgbouncer !== 'true') {
+              throw new Error(`${name} transaction pooler (:6543) requires pgbouncer=true`);
+            }
+            if (expectPort === '5432' && pgbouncer === 'true') {
+              throw new Error(`${name} (:5432) must not set pgbouncer=true`);
+            }
+            console.log(`${name} validated: project=${TARGET_REF} port=${port} sslmode=${sslmode}`);
+          }
+
+          validateDbUrl('DATABASE_URL', process.env.DATABASE_URL, '6543');
+          validateDbUrl('DIRECT_URL', process.env.DIRECT_URL, '5432');
+
+          if (process.env.OPERATION === 'bootstrap') {
+            const adminPw = process.env.ADMIN_PASSWORD || '';
+            const citizenPw = process.env.CITIZEN_PASSWORD || '';
+            if (adminPw.trim().length < 24) {
+              throw new Error('ADMIN_PASSWORD secret is missing or shorter than 24 characters');
+            }
+            if (citizenPw.trim().length < 24) {
+              throw new Error('CITIZEN_PASSWORD secret is missing or shorter than 24 characters');
+            }
+            if (adminPw === citizenPw) {
+              throw new Error('ADMIN_PASSWORD and CITIZEN_PASSWORD must be distinct');
+            }
+            console.log('Bootstrap password secrets validated (length >= 24, distinct)');
+          }
+          EOF
+
+      - name: Preflight — Read-only DB connectivity, target, and migration inspection
+        if: ${{ inputs.operation == 'preflight' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          node << 'EOF'
+          const { PrismaClient } = require('@prisma/client');
+          const redact = (msg) => String(msg || '').replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_URL]');
+
+          async function main() {
+            const pooled = new PrismaClient();
+            const direct = new PrismaClient({ datasources: { db: { url: process.env.DIRECT_URL } } });
+            try {
+              await pooled.$queryRawUnsafe('SELECT 1 AS ok');
+              console.log('DATABASE_URL (Transaction Pooler) connectivity: OK');
+
+              const [meta] = await direct.$queryRawUnsafe('SELECT current_database() AS db_name');
+              console.log('DIRECT_URL (Session/Direct :5432) connectivity: OK, database:', meta?.db_name);
+
+              const [migTable] = await direct.$queryRawUnsafe(
+                "SELECT to_regclass('public._prisma_migrations')::text AS reg",
+              );
+              const hasMigrationsTable = Boolean(migTable && migTable.reg);
+              console.log('_prisma_migrations exists:', hasMigrationsTable);
+
+              if (hasMigrationsTable) {
+                const rows = await direct.$queryRawUnsafe(
+                  'SELECT migration_name, finished_at IS NOT NULL AS finished, rolled_back_at IS NOT NULL AS rolled_back, applied_steps_count FROM _prisma_migrations ORDER BY started_at ASC',
+                );
+                console.log('_prisma_migrations rows:', JSON.stringify(rows));
+                const failed = rows.filter((r) => !r.finished && !r.rolled_back);
+                if (failed.length > 0) {
+                  throw new Error(`Failed/incomplete migrations in _prisma_migrations: ${failed.map((f) => f.migration_name).join(', ')}`);
+                }
+              }
+
+              const tables = await direct.$queryRawUnsafe(
+                "SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename",
+              );
+              console.log('Public schema table count:', tables.length);
+            } catch (err) {
+              console.error('Preflight error:', redact(err?.message));
+              process.exit(1);
+            } finally {
+              await pooled.$disconnect().catch(() => {});
+              await direct.$disconnect().catch(() => {});
+            }
+          }
+          main();
+          EOF
+          set +e
+          STATUS_OUT=$(./node_modules/.bin/prisma migrate status --schema=prisma/schema.prisma 2>&1)
+          STATUS_CODE=$?
+          set -e
+          printf '%s\n' "$STATUS_OUT" | sed -E 's#postgres(ql)?://[^[:space:]'\''"]+#[REDACTED_URL]#gi'
+          if [ $STATUS_CODE -ne 0 ] && ! printf '%s' "$STATUS_OUT" | grep -q 'have not yet been applied'; then
+            exit $STATUS_CODE
+          fi
+
+      - name: Migrate — Apply Prisma migrations (prisma migrate deploy) and verify
+        if: ${{ inputs.operation == 'migrate' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          run_prisma_redacted() {
+            set +e
+            OUT=$("$@" 2>&1)
+            CODE=$?
+            set -e
+            printf '%s\n' "$OUT" | sed -E 's#postgres(ql)?://[^[:space:]'\''"]+#[REDACTED_URL]#gi'
+            return $CODE
+          }
+
+          run_prisma_redacted ./node_modules/.bin/prisma migrate deploy --schema=prisma/schema.prisma
+          run_prisma_redacted ./node_modules/.bin/prisma migrate status --schema=prisma/schema.prisma
+          node << 'EOF'
+          const { PrismaClient } = require('@prisma/client');
+          const redact = (msg) => String(msg || '').replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_URL]');
+          const EXPECTED_MIGRATIONS = [
+            '20261102000100_init',
+            '20261114083020_add_news_comments',
+            '20261210000100_enable_rls_isolation',
+            '20261211000100_add_contact_inquiries',
+          ];
+
+          async function main() {
+            const direct = new PrismaClient({ datasources: { db: { url: process.env.DIRECT_URL } } });
+            const pooled = new PrismaClient();
+            try {
+              const applied = await direct.$queryRawUnsafe(
+                'SELECT migration_name, finished_at IS NOT NULL AS finished, rolled_back_at IS NOT NULL AS rolled_back FROM _prisma_migrations ORDER BY started_at ASC',
+              );
+              for (const name of EXPECTED_MIGRATIONS) {
+                const row = applied.find((r) => r.migration_name === name);
+                if (!row || !row.finished || row.rolled_back) {
+                  throw new Error(`Migration verification failed for: ${name}`);
+                }
+              }
+              const tables = await direct.$queryRawUnsafe(
+                "SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename",
+              );
+              const rlsDisabled = tables.filter((t) => !t.rowsecurity).map((t) => t.tablename);
+              console.log(
+                'Verified applied migrations:',
+                EXPECTED_MIGRATIONS.length,
+                '| public tables:',
+                tables.length,
+                '| RLS disabled tables:',
+                JSON.stringify(rlsDisabled),
+              );
+              if (tables.length < 47 || rlsDisabled.length > 0) {
+                throw new Error('Schema or RLS verification failed');
+              }
+              await pooled.$queryRawUnsafe('SELECT 1');
+              const [instCount, svcCount, userCount] = await Promise.all([
+                pooled.institution.count(),
+                pooled.service.count(),
+                pooled.user.count(),
+              ]);
+              console.log('Pooled Prisma read verification OK:', { instCount, svcCount, userCount });
+            } catch (err) {
+              console.error('Migration verification error:', redact(err?.message));
+              process.exit(1);
+            } finally {
+              await pooled.$disconnect().catch(() => {});
+              await direct.$disconnect().catch(() => {});
+            }
+          }
+          main();
+          EOF
+
+      - name: Bootstrap — Run safe production account bootstrap and verify roles
+        if: ${{ inputs.operation == 'bootstrap' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          CITIZEN_PASSWORD: ${{ secrets.CITIZEN_PASSWORD }}
+        run: |
+          run_redacted() {
+            set +e
+            OUT=$("$@" 2>&1)
+            CODE=$?
+            set -e
+            printf '%s\n' "$OUT" | sed -E 's#postgres(ql)?://[^[:space:]'\''"]+#[REDACTED_URL]#gi'
+            return $CODE
+          }
+
+          run_redacted ./node_modules/.bin/prisma migrate status --schema=prisma/schema.prisma
+          run_redacted ./node_modules/.bin/ts-node --project prisma/tsconfig.json prisma/bootstrap-production-accounts.ts
+          node << 'EOF'
+          const { PrismaClient } = require('@prisma/client');
+          const redact = (msg) => {
+            let text = String(msg || '').replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_URL]');
+            for (const k of ['DATABASE_URL', 'DIRECT_URL', 'ADMIN_PASSWORD', 'CITIZEN_PASSWORD']) {
+              const v = process.env[k];
+              if (v && v.length >= 6) text = text.split(v).join(`[REDACTED_${k}]`);
+            }
+            return text;
+          };
+
+          async function main() {
+            const prisma = new PrismaClient();
+            try {
+              const admin = await prisma.user.findUnique({
+                where: { email: 'admin@mesob.et' },
+                select: {
+                  id: true,
+                  email: true,
+                  status: true,
+                  deletedAt: true,
+                  userRoles: { select: { role: { select: { name: true } } } },
+                },
+              });
+              const citizen = await prisma.user.findUnique({
+                where: { email: 'citizen@test.et' },
+                select: {
+                  id: true,
+                  email: true,
+                  status: true,
+                  deletedAt: true,
+                  citizenProfile: { select: { id: true } },
+                  userRoles: { select: { role: { select: { name: true } } } },
+                },
+              });
+              const adminRoles = (admin?.userRoles || []).map((r) => r.role.name);
+              const citizenRoles = (citizen?.userRoles || []).map((r) => r.role.name);
+              if (!admin || admin.status !== 'ACTIVE' || admin.deletedAt || !adminRoles.includes('super_admin')) {
+                throw new Error('Super Admin verification failed');
+              }
+              if (!citizen || citizen.status !== 'ACTIVE' || citizen.deletedAt || !citizenRoles.includes('citizen') || !citizen.citizenProfile) {
+                throw new Error('Test Citizen verification failed');
+              }
+              console.log('Verified accounts:', JSON.stringify([
+                { email: admin.email, status: admin.status, roles: adminRoles },
+                { email: citizen.email, status: citizen.status, roles: citizenRoles, hasCitizenProfile: true },
+              ]));
+            } catch (err) {
+              console.error('Bootstrap verification error:', redact(err?.message));
+              process.exit(1);
+            } finally {
+              await prisma.$disconnect().catch(() => {});
+            }
+          }
+          main();
+          EOF
