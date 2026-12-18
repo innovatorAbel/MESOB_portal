@@ -24,7 +24,7 @@ jobs:
   database-init:
     name: Production DB (${{ inputs.operation }})
     runs-on: ubuntu-latest
-    environment: production
+    environment: Production
     timeout-minutes: 10
 
     steps:
@@ -69,7 +69,7 @@ jobs:
           EOF
           ./node_modules/.bin/prisma generate --schema=prisma/schema.prisma
 
-      - name: Validate required secrets and target Supabase project (ovzylwfspyvdxj)
+      - name: Validate required secrets and target Supabase project (ovzylwfspyvdxynwdtpm)
         env:
           OPERATION: ${{ inputs.operation }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -78,7 +78,7 @@ jobs:
           CITIZEN_PASSWORD: ${{ secrets.CITIZEN_PASSWORD }}
         run: |
           node << 'EOF'
-          const TARGET_REF = 'ovzylwfspyvdxj';
+          const TARGET_REF = 'ovzylwfspyvdxynwdtpm';
           const ALLOWED_SSL = new Set(['require', 'verify-ca', 'verify-full']);
 
           function safeDecode(value) {
